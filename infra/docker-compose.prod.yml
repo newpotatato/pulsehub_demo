@@ -1,0 +1,68 @@
+# Production overrides for PulseHub
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Run setup_server.sh first to get wildcard SSL certificate and create directories.
+# Copy infra/.env to the server and fill in all keys before starting.
+
+services:
+
+  deploy-service:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /opt/pultrekker/data:/data         # persistent: secrets, history, similarity
+      - /opt/pultrekker/projects:/data/projects
+    environment:
+      DEPLOY_LOCAL_MODE: "false"
+      DEPLOY_BASE_DOMAIN: "pulsetracker.ru"
+      DEPLOY_REGISTRY_URL: "localhost:5000"
+      DEPLOY_PROJECTS_DIR: "/data/projects"
+      DEPLOY_HEALTH_CHECK_HOST: "127.0.0.1"
+      # НЕ ПРОВЕРЕНО на реальном сервере: на Docker Desktop (dev) "loki" не резолвится из
+      # logging-плагина, рабочим оказался только host.docker.internal (см. docker-compose.yml).
+      # На native Linux Docker Engine поведение плагина может отличаться — проверить первым
+      # делом после реального деплоя: задеплоить контейнер, проверить /loki/api/v1/labels.
+      LOKI_URL: "http://loki:3100"
+      PULSE_JWT_SECRET: "${PULSE_JWT_SECRET:-}"
+
+  traefik:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/traefik.yml:/traefik.yml:ro
+      - /opt/pultrekker/acme:/acme         # Let's Encrypt certs persisted on host
+    environment:
+      - TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL=${ACME_EMAIL:-admin@pulsetracker.ru}
+
+  grafana:
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD}"
+      GF_SERVER_ROOT_URL: "https://grafana.pulsetracker.ru"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.grafana.rule: "Host(`grafana.pulsetracker.ru`)"
+      traefik.http.routers.grafana.entrypoints: "websecure"
+      traefik.http.routers.grafana.tls.certresolver: "letsencrypt"
+      # Явный domains/sans на конкретном роутере — подстраховка против известного
+      # бага Traefik, когда certResolver+domains только на entrypoint иногда не
+      # выпускает wildcard (https://github.com/traefik/traefik/issues/12109).
+      traefik.http.routers.grafana.tls.domains[0].main: "pulsetracker.ru"
+      traefik.http.routers.grafana.tls.domains[0].sans: "*.pulsetracker.ru"
+      traefik.http.services.grafana.loadbalancer.server.port: "3000"
+
+  # cAdvisor — disable privileged on prod if kernel doesn't support it
+  cadvisor:
+    restart: unless-stopped
+
+  # Registry — accessible only internally in prod (no port exposure)
+  registry:
+    ports: []
+
+  # Loki — no external port in prod
+  loki:
+    ports: []
+
+  # Tool Proxy — internal only
+  tool-proxy:
+    ports: []

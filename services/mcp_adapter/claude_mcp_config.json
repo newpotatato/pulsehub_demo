@@ -1,0 +1,20 @@
+{
+  "_comment": "Add the 'pulse' block to ~/.claude/settings.json -> mcpServers. Adjust 'cwd' to the absolute path of this directory. Or run: python scripts/configure_mcp.py /abs/path/to/services/mcp_adapter infra/.env",
+  "mcpServers": {
+    "pulse": {
+      "command": "python",
+      "args": ["-m", "mcp_adapter"],
+      "cwd": "/ABSOLUTE/PATH/TO/pulsehub/services/mcp_adapter",
+      "env": {
+        "PULSE_TOOL_PROXY_URL": "http://127.0.0.1:8080",
+        "PULSE_SUBJECT_TYPE": "user",
+        "PULSE_SUBJECT_ID": "local-dev",
+        "PULSE_TENANT_ID": "default",
+        "PULSE_ACCESS_LABEL": "restricted",
+        "PULSE_REGISTRY": "localhost:5000",
+        "PULSE_REGISTER_CATALOG": "false",
+        "MCP_TRANSPORT": "stdio"
+      }
+    }
+  }
+}

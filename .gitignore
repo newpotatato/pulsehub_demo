@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Env secrets
+.env
+*.env.local
+
+# Logs & data
+logs/
+*.log
+
+# Console demo workspace (сгенерированные демо-проекты) и runtime-настройки (ключи API)
+console/workspace/
+console/settings.json
+
+# CLI demo workspace и runtime-настройки (ключи API)
+cli/workspace/
+cli/settings.json
+
+# OS
+.DS_Store
+Thumbs.db

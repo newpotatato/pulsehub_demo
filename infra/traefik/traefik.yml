@@ -1,0 +1,47 @@
+api:
+  dashboard: true
+  insecure: true    # dashboard on :8080 (port-bound to 127.0.0.1:8888 in compose)
+
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entrypoint:
+          to: websecure
+          scheme: https
+          permanent: true
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt
+        domains:
+          - main: "pulsetracker.ru"
+            sans:
+              - "*.pulsetracker.ru"
+
+providers:
+  docker:
+    endpoint: "unix:///var/run/docker.sock"
+    exposedByDefault: false
+    network: pultrekker-proxy     # only route containers on this shared network
+    watch: true
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: "admin@pulsetracker.ru"
+      storage: "/acme/acme.json"
+      # DNS-01 через reg.ru: один wildcard-сертификат на *.pulsetracker.ru,
+      # выпускается и продлевается Traefik автоматически (учётные данные —
+      # REGRU_USERNAME / REGRU_PASSWORD в env контейнера traefik).
+      # http-01 не подходит для wildcard-доменов, поэтому он не используется.
+      dnsChallenge:
+        provider: regru
+        delayBeforeCheck: 30s
+
+log:
+  level: "INFO"
+
+accessLog: {}

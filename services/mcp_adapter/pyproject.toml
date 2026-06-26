@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=42"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pulse-mcp-adapter"
+version = "0.1.0"
+description = "MCP adapter that exposes Pulse Tool Proxy tools to IDE agents"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp[cli]>=1.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+pulse-mcp = "mcp_adapter.server:main"
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = ["mcp_adapter*"]
