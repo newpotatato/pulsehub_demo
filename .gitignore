@@ -13,9 +13,8 @@ __pycache__/
 logs/
 *.log
 
-# Console demo workspace (сгенерированные демо-проекты) и runtime-настройки (ключи API)
-console/workspace/
-console/settings.json
+# Console (не используется, CLI-first подход)
+console/
 
 # CLI demo workspace и runtime-настройки (ключи API)
 cli/workspace/

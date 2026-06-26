@@ -43,6 +43,26 @@ def _ensure_logged_in(registry_host: str) -> None:
         logger.warning("docker login warning: %s", result.stderr.strip())
 
 
+def build(image_tag: str, build_dir: "Path") -> None:
+    logger.info("Building image: %s from %s", image_tag, build_dir)
+    result = subprocess.run(
+        ["docker", "build", "-t", image_tag, str(build_dir)],
+        capture_output=True, text=True, timeout=300,
+    )
+    if result.returncode != 0:
+        # Последние 30 строк stdout+stderr для диагностики
+        output = (result.stdout + result.stderr).strip()
+        tail = "\n".join(output.splitlines()[-30:])
+        raise RuntimeError(tail)
+    logger.info("Image built: %s", image_tag)
+
+
+def push(image_tag: str) -> None:
+    _ensure_logged_in(image_tag.split("/")[0])
+    logger.info("Pushing image: %s", image_tag)
+    _run(["docker", "push", image_tag], timeout=300)
+
+
 def pull(image_tag: str) -> None:
     _ensure_logged_in(image_tag.split("/")[0])
     logger.info("Pulling image: %s", image_tag)
@@ -64,13 +84,20 @@ def ensure_tenant_network(project_id: str) -> str:
     try:
         _run(["docker", "network", "inspect", net], timeout=5)
     except RuntimeError:
-        _run(["docker", "network", "create", "--internal", net], timeout=15)
-        logger.info("Created tenant network: %s", net)
+        cmd = ["docker", "network", "create"]
+        if not _LOCAL_MODE:
+            # Internal flag isolates containers from internet in production.
+            # Skipped in local dev because Docker Desktop WSL2 blocks port publishing
+            # when a container is on an --internal network.
+            cmd.append("--internal")
+        cmd.append(net)
+        _run(cmd, timeout=15)
+        logger.info("Created tenant network: %s (internal=%s)", net, not _LOCAL_MODE)
     return net
 
 
-def connect_to_proxy_network(container_name: str, proxy_network: str) -> None:
-    if not proxy_network:
+def connect_to_proxy_network(container_name: str, proxy_network: str, enabled: bool = True) -> None:
+    if not proxy_network or not enabled:
         return
     try:
         _run(["docker", "network", "connect", proxy_network, container_name], timeout=10)
@@ -177,6 +204,19 @@ def get_container_status(container_name: str) -> Optional[dict]:
         }
     except (RuntimeError, json.JSONDecodeError):
         return None
+
+
+def health_check_exec(container_name: str, container_port: int, path: str = "/health") -> bool:
+    """Health check via docker exec — works without network access or port mapping."""
+    result = subprocess.run(
+        [
+            "docker", "exec", container_name,
+            "python", "-c",
+            f"import urllib.request,sys; r=urllib.request.urlopen('http://localhost:{container_port}{path}',timeout=4); sys.exit(0 if r.status==200 else 1)",
+        ],
+        capture_output=True, text=True, timeout=10,
+    )
+    return result.returncode == 0
 
 
 def get_logs(project_id: str, tail: int = 100, slot: str = "") -> str:

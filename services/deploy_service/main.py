@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import threading
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from . import config, docker_manager, nginx_manager
+from . import code_scanner, config, docker_manager, nginx_manager
 from . import secrets_store, deploy_history, similarity_store, metrics as metrics_module
 from .fingerprint import extract_stack_tags
-from .models import CreateDomainRequest, DeployResponse, PushRequest, UpdateRequest, SecretSetRequest
+from .models import BuildRequest, CreateDomainRequest, DeployResponse, GenerateRequest, PushRequest, UpdateRequest, SecretSetRequest
 from .registry import ProjectRegistry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -26,6 +29,14 @@ _registry = ProjectRegistry(config.PROJECTS_DIR)
 
 MAX_DEPLOYS_PER_HOUR = 10
 _deploy_timestamps: dict[str, list[float]] = defaultdict(list)
+
+# project_id == субдомен: эти имена резервируем за платформой
+_RESERVED_PROJECT_IDS = {
+    "api", "deploy", "registry", "grafana", "loki", "traefik",
+    "www", "mail", "smtp", "ftp", "ssh", "vpn", "cdn",
+    "admin", "root", "health", "status", "metrics", "logs",
+    "console", "dashboard", "monitor", "proxy", "gateway",
+}
 
 HEALTH_CHECK_TIMEOUT_S = 60
 HEALTH_CHECK_INTERVAL_S = 3
@@ -73,9 +84,21 @@ def _traefik_host(project_id: str, preview: bool = False) -> str:
     return f"{subdomain}.{config.BASE_DOMAIN}"
 
 
-def _wait_for_health(host_port: int, label: str = "") -> bool:
-    url = f"http://{config.HEALTH_CHECK_HOST}:{host_port}{HEALTH_CHECK_PATH}"
+def _wait_for_health(host_port: int, label: str = "",
+                     container_name: str = "", container_port: int = 0) -> bool:
     deadline = time.time() + HEALTH_CHECK_TIMEOUT_S
+
+    # В local-mode используем docker exec — надёжнее, чем host.docker.internal
+    # для только что запущенных контейнеров с internal-сетями.
+    if config.LOCAL_MODE and container_name:
+        while time.time() < deadline:
+            if docker_manager.health_check_exec(container_name, container_port or host_port, HEALTH_CHECK_PATH):
+                logger.info("Health OK (exec) %s", label)
+                return True
+            time.sleep(HEALTH_CHECK_INTERVAL_S)
+        return False
+
+    url = f"http://{config.HEALTH_CHECK_HOST}:{host_port}{HEALTH_CHECK_PATH}"
     while time.time() < deadline:
         try:
             r = httpx.get(url, timeout=5)
@@ -89,7 +112,8 @@ def _wait_for_health(host_port: int, label: str = "") -> bool:
 
 
 def _start_slot(project_id: str, slot: str, image_tag: str,
-                host_port: int, container_port: int, preview: bool = False) -> None:
+                host_port: int, container_port: int, preview: bool = False,
+                connect_proxy: bool = True) -> None:
     name = docker_manager.container_name(project_id, slot)
     tenant_net = docker_manager.ensure_tenant_network(project_id)
     docker_manager.run_container(
@@ -102,7 +126,7 @@ def _start_slot(project_id: str, slot: str, image_tag: str,
         extra_env=_pulse_env(project_id),
         traefik_host=_traefik_host(project_id, preview=preview),
     )
-    docker_manager.connect_to_proxy_network(name, config.PROXY_NETWORK)
+    docker_manager.connect_to_proxy_network(name, config.PROXY_NETWORK, enabled=connect_proxy)
 
 
 def _teardown_slot_delayed(project_id: str, slot: str, delay_s: int = BLUE_GREEN_STANDBY_S) -> None:
@@ -121,6 +145,9 @@ def health():
 
 @app.post("/deploy/create", response_model=DeployResponse)
 def create_domain(req: CreateDomainRequest, _: None = Depends(_verify_token)):
+    if req.project_id in _RESERVED_PROJECT_IDS:
+        raise HTTPException(status_code=422,
+            detail=f"Имя проекта {req.project_id!r} зарезервировано платформой. Выбери другое.")
     project = _registry.get(req.project_id)
     if project:
         host_port = project["port"]
@@ -136,12 +163,164 @@ def create_domain(req: CreateDomainRequest, _: None = Depends(_verify_token)):
                           image=req.image, port=host_port, message=f"Зарезервирован: {url}")
 
 
+_CODEGEN_SYSTEM = """\
+Ты — инженер платформы PulseHub. Напиши готовый FastAPI-сервис на Python.
+
+Обязательные требования:
+- GET /health → {"status": "ok"} (HTTP 200, иначе деплой упадёт)
+- POST /chat принимает {"message": str}, возвращает {"response": str}
+- GET / возвращает простой HTML чат-виджет с полем ввода и кнопкой отправки
+- Слушает 0.0.0.0:8000
+- Никаких заглушек — код должен реально работать
+
+Если сервису нужен LLM — используй Anthropic SDK:
+```python
+import os
+from anthropic import AsyncAnthropic
+_client = AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+resp = await _client.messages.create(model="claude-haiku-4-5-20251001", max_tokens=1024,
+    messages=[{"role": "user", "content": message}])
+text = resp.content[0].text
+```
+
+Ответь строго в этом формате (без лишнего текста):
+===MAIN_PY===
+<полный код main.py>
+===REQUIREMENTS===
+<requirements.txt построчно>
+"""
+
+
+def _codegen(description: str) -> tuple[str, str]:
+    """Генерирует main.py и requirements.txt по описанию. Возвращает (main_py, requirements)."""
+    import re as _re
+
+    if config.ANTHROPIC_API_KEY:
+        try:
+            import anthropic as _anthropic
+            resp = _anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY).messages.create(
+                model="claude-haiku-4-5-20251001", max_tokens=4096,
+                system=_CODEGEN_SYSTEM,
+                messages=[{"role": "user", "content": description}],
+            )
+            text = resp.content[0].text
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Anthropic codegen error: {exc}")
+    elif config.OPENAI_API_KEY:
+        try:
+            import openai as _openai
+            resp = _openai.OpenAI(api_key=config.OPENAI_API_KEY).chat.completions.create(
+                model="gpt-4o-mini", max_tokens=4096,
+                messages=[{"role": "system", "content": _CODEGEN_SYSTEM},
+                          {"role": "user", "content": description}],
+            )
+            text = resp.choices[0].message.content or ""
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"OpenAI codegen error: {exc}")
+    else:
+        raise HTTPException(status_code=503,
+                            detail="На сервере не настроен LLM-ключ. Обратись к администратору платформы.")
+
+    main_part = text.split("===MAIN_PY===", 1)[-1]
+    main_code, _, req_part = main_part.partition("===REQUIREMENTS===")
+
+    def _strip(s: str) -> str:
+        s = s.strip()
+        s = _re.sub(r"^```[a-zA-Z0-9_+-]*\n", "", s)
+        return _re.sub(r"\n```\s*$", "", s).strip()
+
+    return _strip(main_code), _strip(req_part)
+
+
+@app.post("/deploy/generate", response_model=DeployResponse)
+def generate_and_deploy(req: GenerateRequest, _: None = Depends(_verify_token)):
+    """Генерирует код по описанию и деплоит. Docker и LLM-ключи у пользователя не нужны."""
+    if req.project_id in _RESERVED_PROJECT_IDS:
+        raise HTTPException(status_code=422,
+            detail=f"Имя проекта {req.project_id!r} зарезервировано платформой. Выбери другое.")
+    _check_rate_limit(req.project_id)
+
+    main_code, req_txt = _codegen(req.description)
+    if not main_code:
+        raise HTTPException(status_code=500, detail="Модель не вернула код.")
+
+    files = {"main.py": main_code}
+    if req_txt:
+        # убеждаемся что uvicorn есть
+        if "uvicorn" not in req_txt:
+            req_txt += "\nuvicorn[standard]"
+        files["requirements.txt"] = req_txt
+
+    return build_and_deploy(
+        BuildRequest(project_id=req.project_id, files=files, port=8000, preview=req.preview),
+        _=None,
+    )
+
+
+@app.post("/deploy/build", response_model=DeployResponse)
+def build_and_deploy(req: BuildRequest, _: None = Depends(_verify_token)):
+    """Принимает файлы проекта, билдит образ на сервере и деплоит. Docker на клиенте не нужен."""
+    if req.project_id in _RESERVED_PROJECT_IDS:
+        raise HTTPException(status_code=422,
+            detail=f"Имя проекта {req.project_id!r} зарезервировано платформой. Выбери другое.")
+    _check_rate_limit(req.project_id)
+
+    # Dockerfile всегда генерируем сами — пользовательский игнорируем
+    files = {k: v for k, v in req.files.items()
+             if k.lower() not in ("dockerfile",)}
+
+    build_dir = Path(tempfile.mkdtemp(prefix=f"pulse-build-{req.project_id}-"))
+    try:
+        for filename, content in files.items():
+            safe_name = Path(filename).name  # запрещаем path traversal
+            if safe_name != filename or (safe_name.startswith(".") and safe_name != ".dockerignore"):
+                continue
+            (build_dir / filename).write_text(content, encoding="utf-8")
+
+        # Сканируем код перед сборкой
+        scan_issues = code_scanner.scan_files(files)
+        if scan_issues:
+            raise HTTPException(status_code=422, detail="Код не прошёл проверку безопасности:\n" + "\n".join(scan_issues))
+
+        # Генерируем Dockerfile на сервере
+        project_type = code_scanner.detect_project_type(files)
+        (build_dir / "Dockerfile").write_text(
+            code_scanner.generate_dockerfile(project_type, req.port), encoding="utf-8"
+        )
+
+        image_tag = f"{config.REGISTRY_URL}/{req.project_id}:v{int(time.time())}"
+        try:
+            docker_manager.build(image_tag, build_dir)
+            docker_manager.push(image_tag)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=f"Build error:\n{exc}")
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+    # Регистрируем проект если новый
+    project = _registry.get(req.project_id)
+    if not project:
+        _registry.allocate_port(req.project_id, image_tag, req.port)
+        nginx_manager.write_vhost(req.project_id, _registry.get(req.project_id)["port"])
+        try:
+            nginx_manager.reload_nginx()
+        except RuntimeError as exc:
+            logger.warning("nginx reload: %s", exc)
+
+    connect_proxy = code_scanner.needs_proxy_network(files)
+    return push(PushRequest(project_id=req.project_id, image_tag=image_tag),
+                preview=req.preview, connect_proxy=connect_proxy,
+                _skip_rate_limit=True, _=None)
+
+
 @app.post("/deploy/push", response_model=DeployResponse)
-def push(req: PushRequest, preview: bool = False, _: None = Depends(_verify_token)):
+def push(req: PushRequest, preview: bool = False, connect_proxy: bool = True,
+         _skip_rate_limit: bool = False, _: None = Depends(_verify_token)):
     project = _registry.get(req.project_id)
     if not project:
         raise HTTPException(status_code=404, detail=f"Проект {req.project_id!r} не найден.")
-    _check_rate_limit(req.project_id)
+    if not _skip_rate_limit:
+        _check_rate_limit(req.project_id)
 
     container_port = project.get("container_port", 8000)
 
@@ -150,12 +329,17 @@ def push(req: PushRequest, preview: bool = False, _: None = Depends(_verify_toke
         docker_manager.stop_and_remove(docker_manager.container_name(req.project_id, "preview"))
         try:
             docker_manager.pull(req.image_tag)
-            _start_slot(req.project_id, "preview", req.image_tag, preview_port, container_port, preview=True)
+            _start_slot(req.project_id, "preview", req.image_tag, preview_port, container_port,
+                        preview=True, connect_proxy=connect_proxy)
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc))
-        if not _wait_for_health(preview_port, label=f"{req.project_id}-preview"):
+        preview_name = docker_manager.container_name(req.project_id, "preview")
+        if not _wait_for_health(preview_port, label=f"{req.project_id}-preview",
+                                container_name=preview_name, container_port=container_port):
+            logs = docker_manager.get_logs(req.project_id, tail=30, slot="preview")
             docker_manager.stop_and_remove(docker_manager.container_name(req.project_id, "preview"))
-            raise HTTPException(status_code=502, detail="Preview не прошёл health check.")
+            raise HTTPException(status_code=502,
+                detail=f"Preview не прошёл health check.\n\nПоследние логи:\n{logs}")
         url = _project_url(req.project_id, preview_port, preview=True)
         deploy_history.record(req.project_id, req.image_tag, url, slot="preview")
         return DeployResponse(project_id=req.project_id, url=url, status="preview",
@@ -171,15 +355,20 @@ def push(req: PushRequest, preview: bool = False, _: None = Depends(_verify_toke
 
     try:
         docker_manager.pull(req.image_tag)
-        _start_slot(req.project_id, next_slot, req.image_tag, next_port, container_port)
+        _start_slot(req.project_id, next_slot, req.image_tag, next_port, container_port,
+                    connect_proxy=connect_proxy)
     except RuntimeError as exc:
         deploy_history.update_status(record_id, "failed")
         raise HTTPException(status_code=500, detail=str(exc))
 
-    if not _wait_for_health(next_port, label=f"{req.project_id}-{next_slot}"):
+    next_name = docker_manager.container_name(req.project_id, next_slot)
+    if not _wait_for_health(next_port, label=f"{req.project_id}-{next_slot}",
+                            container_name=next_name, container_port=container_port):
+        logs = docker_manager.get_logs(req.project_id, tail=30, slot=next_slot)
         docker_manager.stop_and_remove(docker_manager.container_name(req.project_id, next_slot))
         deploy_history.update_status(record_id, "failed")
-        raise HTTPException(status_code=502, detail=f"Health check не прошёл. Прод не тронут.")
+        raise HTTPException(status_code=502,
+            detail=f"Health check не прошёл. Прод не тронут.\n\nПоследние логи:\n{logs}")
 
     nginx_manager.write_vhost(req.project_id, next_port)
     try:
@@ -272,6 +461,7 @@ def rollback(project_id: str, _: None = Depends(_verify_token)):
 
 def _slot_status(project_id: str, project: dict, slot: str) -> DeployResponse:
     host_port = project.get(f"{slot}_port") or project.get("port", 0)
+    container_port = project.get("container_port", 8000)
     preview = (slot == "preview")
     url = _project_url(project_id, host_port, preview=preview)
     name = docker_manager.container_name(project_id, slot)
@@ -280,11 +470,15 @@ def _slot_status(project_id: str, project: dict, slot: str) -> DeployResponse:
         return DeployResponse(project_id=project_id, url=url, status="stopped",
                               image=project.get("image", ""), active_slot=slot)
     healthy = False
-    try:
-        r = httpx.get(f"http://{config.HEALTH_CHECK_HOST}:{host_port}/health", timeout=5)
-        healthy = r.status_code == 200
-    except Exception:
-        pass
+    if container["running"]:
+        if config.LOCAL_MODE:
+            healthy = docker_manager.health_check_exec(name, container_port)
+        else:
+            try:
+                r = httpx.get(f"http://{config.HEALTH_CHECK_HOST}:{host_port}/health", timeout=5)
+                healthy = r.status_code == 200
+            except Exception:
+                pass
     status_str = "healthy" if healthy else ("running" if container["running"] else "stopped")
     if container.get("oom_killed"):
         status_str = "oom_killed"
@@ -434,11 +628,15 @@ def list_projects(_: None = Depends(_verify_token)):
         container = docker_manager.get_container_status(name)
         healthy = False
         if container and container.get("running"):
-            try:
-                r = httpx.get(f"http://{config.HEALTH_CHECK_HOST}:{host_port}/health", timeout=3)
-                healthy = r.status_code == 200
-            except Exception:
-                pass
+            if config.LOCAL_MODE:
+                cport = info.get("container_port", 8000)
+                healthy = docker_manager.health_check_exec(name, cport)
+            else:
+                try:
+                    r = httpx.get(f"http://{config.HEALTH_CHECK_HOST}:{host_port}/health", timeout=3)
+                    healthy = r.status_code == 200
+                except Exception:
+                    pass
         status_str = ("oom_killed" if (container and container.get("oom_killed"))
                       else "healthy" if healthy
                       else "running" if (container and container.get("running"))
@@ -449,11 +647,16 @@ def list_projects(_: None = Depends(_verify_token)):
             preview_c = docker_manager.get_container_status(preview_name)
             if preview_c and preview_c.get("running"):
                 preview_port = info["preview_port"]
-                try:
-                    r2 = httpx.get(f"http://{config.HEALTH_CHECK_HOST}:{preview_port}/health", timeout=3)
-                    status_str = "healthy" if r2.status_code == 200 else "running"
-                except Exception:
-                    status_str = "running"
+                if config.LOCAL_MODE:
+                    preview_name = docker_manager.container_name(pid, "preview")
+                    cport = info.get("container_port", 8000)
+                    status_str = "healthy" if docker_manager.health_check_exec(preview_name, cport) else "running"
+                else:
+                    try:
+                        r2 = httpx.get(f"http://{config.HEALTH_CHECK_HOST}:{preview_port}/health", timeout=3)
+                        status_str = "healthy" if r2.status_code == 200 else "running"
+                    except Exception:
+                        status_str = "running"
                 host_port = preview_port
                 active_slot = "preview"
         result.append({"project_id": pid, "url": _project_url(pid, host_port),

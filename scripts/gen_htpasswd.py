@@ -33,13 +33,15 @@ def main() -> None:
 
     try:
         import bcrypt
-        hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
     except ImportError:
         print("Installing bcrypt...")
         import subprocess, sys as _sys
         subprocess.check_call([_sys.executable, "-m", "pip", "install", "-q", "bcrypt"])
         import bcrypt
-        hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+
+    hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+    # Docker Registry requires $2y$ prefix (Apache htpasswd format), not $2b$ (Python bcrypt default)
+    hashed = hashed.replace("$2b$", "$2y$", 1)
 
     out = Path(sys.argv[2])
     out.parent.mkdir(parents=True, exist_ok=True)

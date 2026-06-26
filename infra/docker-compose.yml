@@ -22,7 +22,6 @@ services:
   tool-proxy:
     build:
       context: ../services/tool_proxy
-      dockerfile: Dockerfile
     container_name: pulse-tool-proxy
     restart: unless-stopped
     ports:
@@ -41,19 +40,29 @@ services:
   # Needs Docker socket to create/stop containers on the host daemon
   deploy-service:
     build:
-      context: ../services/deploy_service
+      context: ../services
       dockerfile: Dockerfile
     container_name: pulse-deploy-service
     restart: unless-stopped
     ports:
       - "127.0.0.1:8090:8090"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.deploy-api.rule=Host(`deploy.pulsetracker.ru`)"
+      - "traefik.http.routers.deploy-api.entrypoints=websecure"
+      - "traefik.http.routers.deploy-api.tls=true"
+      - "traefik.http.services.deploy-api.loadbalancer.server.port=8090"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - deploy_data:/data           # secrets.db, deploy_history.db, similarity.db, port_registry.json
+    networks:
+      - default
+      - pultrekker-proxy
     depends_on:
       - loki
     environment:
       DEPLOY_REGISTRY_URL: "localhost:5000"
+      DEPLOY_SERVICE_TOKEN: "${DEPLOY_SERVICE_TOKEN}"
       REGISTRY_USER: "${REGISTRY_USER}"
       REGISTRY_PASSWORD: "${REGISTRY_PASSWORD}"
       DEPLOY_PORT_RANGE_START: "12000"
@@ -69,12 +78,6 @@ services:
       MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
       # Local dev: skip nginx, return http://localhost:{port} URLs
       DEPLOY_LOCAL_MODE: "true"
-      # "loki" (compose service DNS) не резолвится из Docker logging-плагина — это не
-      # обычный контейнер на сети, а отдельный daemon-плагин. Проверено эмпирически:
-      # деплой с loki-url=http://loki:3100 не долетает до Loki вообще. host.docker.internal
-      # подтверждён рабочим на Docker Desktop. Прод (Linux) переопределяет это отдельно —
-      # см. docker-compose.prod.yml и [[17 Известные проблемы и упрощения]] в wiki, там
-      # не проверено на реальном сервере.
       LOKI_URL: "http://host.docker.internal:3100"
 
   # Traefik v3 — API gateway, wildcard SSL, dynamic routing for deployed agents

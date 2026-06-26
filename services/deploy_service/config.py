@@ -51,6 +51,7 @@ SSL_KEY = os.environ.get(
 GRAPH_MCP_URL      = os.environ.get("GRAPH_MCP_URL",      "https://graph.pulsetracker.ru/mcp")
 GRAPH_BEARER_TOKEN = os.environ.get("GRAPH_BEARER_TOKEN", "")
 ANTHROPIC_API_KEY  = os.environ.get("ANTHROPIC_API_KEY",  "")
+OPENAI_API_KEY     = os.environ.get("OPENAI_API_KEY",     "")
 
 # --- Docker networking ---
 # Deployed containers are isolated in per-project networks and connected to

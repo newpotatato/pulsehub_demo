@@ -510,21 +510,22 @@ async def api_generate(req: GenerateRequest):
         raise HTTPException(status_code=502, detail="Модель не вернула код в ожидаемом формате.")
 
     req_code = _ensure_required_deps(main_code, req_code)
-    (cwd / "main.py").write_text(main_code, encoding="utf-8")
-    if req_code:
-        (cwd / "requirements.txt").write_text(req_code + "\n", encoding="utf-8")
 
+    # Валидируем во временном файле — рабочий main.py не трогаем до прохождения всех проверок.
     syntax_error = None
-    check = subprocess.run(
-        [sys.executable, "-m", "py_compile", str(cwd / "main.py")],
-        capture_output=True, text=True, timeout=10,
-    )
-    if check.returncode != 0:
-        syntax_error = check.stderr.strip()
+    tmp_py = cwd / "_main_candidate.py"
+    try:
+        tmp_py.write_text(main_code, encoding="utf-8")
+        check = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(tmp_py)],
+            capture_output=True, text=True, timeout=10,
+        )
+        if check.returncode != 0:
+            syntax_error = check.stderr.strip().replace(str(tmp_py), "main.py")
+    finally:
+        tmp_py.unlink(missing_ok=True)
 
     # Доп. страховка сверх промпта: LLM иногда пишет код под старый openai<1.0 SDK
-    # (модуль не установлен в образе, упадёт в runtime, а не на синтаксисе) —
-    # ловим эти конкретные паттерны до деплоя, а не после первого запроса в проде.
     if req.runtime_engine == "gpt":
         bad_patterns = [
             (r"(?<!chat\.)\bcompletions\.create\(", "устаревший completions.create() вместо chat.completions.create()"),
@@ -535,6 +536,12 @@ async def api_generate(req: GenerateRequest):
         found = [msg for pattern, msg in bad_patterns if re.search(pattern, main_code, re.MULTILINE)]
         if found:
             syntax_error = (syntax_error + "\n" if syntax_error else "") + "Найден несовместимый API: " + "; ".join(found)
+
+    # Записываем только если всё чисто — не рушим рабочий бот плохой генерацией.
+    if syntax_error is None:
+        (cwd / "main.py").write_text(main_code, encoding="utf-8")
+        if req_code:
+            (cwd / "requirements.txt").write_text(req_code + "\n", encoding="utf-8")
 
     widget_warning = None
     if not re.search(r'@app\.get\(\s*["\']/["\']', main_code):
@@ -723,6 +730,43 @@ async def api_chat(req: ChatRequest):
         return {"response": msg.content or "", "tools_used": tool_log}
 
     return {"response": "Не удалось получить ответ (слишком много шагов).", "tools_used": tool_log}
+
+
+# ---------------------------------------------------------------------------
+# Dev dashboard — infra health + batched project overview
+# ---------------------------------------------------------------------------
+
+_INFRA_SERVICES = [
+    ("deploy_service", DEPLOY_SERVICE_URL + "/health"),
+    ("tool_proxy",     TOOL_PROXY_URL + "/"),
+    ("registry",       "http://localhost:5000/v2/"),
+    ("traefik",        "http://localhost:8888/"),
+    ("grafana",        "http://localhost:3000/api/health"),
+    ("loki",           "http://localhost:3100/ready"),
+]
+
+
+@app.get("/api/infra")
+def api_infra():
+    result = {}
+    for name, url in _INFRA_SERVICES:
+        try:
+            r = httpx.get(url, timeout=3, follow_redirects=True)
+            result[name] = "ok" if r.status_code < 500 else "error"
+        except Exception:
+            result[name] = "down"
+    return result
+
+
+@app.get("/api/overview")
+def api_overview():
+    try:
+        projects: list = httpx.get(f"{DEPLOY_SERVICE_URL}/deploy/projects", timeout=10).json()
+    except Exception:
+        projects = []
+    if not isinstance(projects, list):
+        projects = []
+    return {"projects": projects}
 
 
 app.mount("/", StaticFiles(directory=str(ROOT / "static"), html=True), name="static")

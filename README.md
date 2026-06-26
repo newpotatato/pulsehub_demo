@@ -1,122 +1,92 @@
 # PulseHub
 
-**Платформа для создания и деплоя AI-агентов.** Менеджер описывает задачу словами в терминале — платформа генерирует код агента, собирает Docker-образ и деплоит его в изолированный контейнер с blue/green переключением.
-
-## Как это работает
+Платформа деплоя AI-агентов и сервисов. Отправляешь код — получаешь HTTPS URL. Docker на клиенте не нужен.
 
 ```
-$ ./pulse.ps1          # или ./pulse.sh на Linux/Mac
-
-=== PulseHub CLI ===
-Оркестратор: gpt. /help для списка команд.
-
-> создай агента для классификации обращений в поддержку и задеплой в preview
-
-  🔧 init_agent({"name": "support-classifier"})
-  🔧 generate_code({"name": "support-classifier", "description": "...", "codegen_engine": "gpt", "runtime_engine": "gpt"})
-  🔧 deploy_agent({"name": "support-classifier", "mode": "preview"})
-    📦 Проект: support-classifier (preview)
-    🔨 docker build...
-    ✅ Образ собран
-    📤 docker push...
-    🚀 Деплой (preview)...
-    ✅ Preview: http://localhost:12019
-
-Агент задеплоен. Для теста: "протестируй support-classifier с сообщением ..."
+pulse ./my-bot  →  https://my-bot.pulsetracker.ru
 ```
 
-Один запрос на естественном языке → LLM-оркестратор вызывает нужные функции платформы → агент в воздухе.
+→ [Архитектура](ARCHITECTURE.md) · [Сценарии использования](SCENARIOS.md)
 
-## Архитектура
-
-```
-Менеджер (terminal)
-    └── CLI REPL (cli/)
-         ├── Оркестратор (Claude/GPT) — понимает задачу, решает что вызвать
-         └── core.py — прямые вызовы платформенных сервисов
-
-Платформа (Docker)
-    ├── Deploy Service (:8090)  — build / push / blue-green deploy / secrets
-    ├── Tool Proxy (:8080)      — MCP-инструменты: данные ClickHouse, деплой, метрики
-    ├── MCP Adapter             — ABAC-авторизация, маршрутизация MCP-запросов
-    ├── Docker Registry (:5000) — хранение образов агентов
-    ├── Traefik                 — маршрутизация {name}.pulsetracker.ru → контейнер
-    ├── Loki + Grafana          — централизованные логи агентов
-    └── cAdvisor                — метрики CPU/RAM каждого контейнера
-
-Задеплоенный агент (контейнер)
-    ├── POST /chat              — принимает запрос, запускает LLM-цикл
-    ├── GET  /health            — health check (обязателен, иначе автоматический rollback)
-    └── MCP-клиент → Tool Proxy → ClickHouse, история деплоев, похожие проекты
-```
-
-## Что умеет CLI
-
-| Что сказать | Что произойдёт |
-|---|---|
-| «создай агента X и задеплой» | `init_agent` → `generate_code` → `deploy_agent` |
-| «покажи статус X» | `get_status` — running/healthy/stopped |
-| «покажи логи X» | `get_logs` — последние N строк из Loki |
-| «протестируй X с сообщением "..."» | `test_chat` — POST /chat на живой контейнер |
-| «список всех проектов» | `list_projects` — все агенты с портами и статусами |
-| «покажи метрики X» | `get_metrics` — CPU/RAM/network из cAdvisor |
-| «найди похожие на X» | `get_similar` — векторный поиск по стеку и паттернам |
-
-## Безопасность
-
-- Кодогенерирующая модель **не имеет доступа к инструментам платформы** — видит только статичный каталог тулзов как текст, чтобы написать правильный код. `GRAPH_BEARER_TOKEN` отсутствует в памяти CLI-процесса полностью.
-- Каждый агент работает в **изолированном контейнере**; токен для доступа к данным инжектируется Deploy Service'ом при деплое и недоступен снаружи.
-- Развёрнутые агенты получают только свои секреты (write-only, прочитать нельзя).
-
-## Быстрый старт (локально)
-
-**Требования:** Docker Desktop, Python 3.11+
-
-```bash
-# 1. Поднять инфраструктуру
-.\dev.ps1          # Windows
-# ./dev.sh         # Linux/Mac
-
-# 2. Добавить GRAPH_BEARER_TOKEN в infra/.env (токен для доступа к данным платформы)
-
-# 3. Запустить CLI
-.\pulse.ps1        # Windows
-# ./pulse.sh       # Linux/Mac
-```
-
-При первом запуске `pulse.ps1/pulse.sh` автоматически создаёт Python venv и ставит зависимости.
-
-### Настройка ключа (один раз)
-
-При первом запуске CLI спросит ключ провайдера, или добавь вручную:
-
-```
-/key openai sk-proj-...
-/key anthropic sk-ant-...
-```
-
-Ключи сохраняются локально в `cli/settings.json` (в `.gitignore`).
+---
 
 ## Структура репозитория
 
 ```
-cli/                — CLI REPL (pulse_cli.py) + бизнес-логика (core.py)
-services/
-  deploy_service/   — HTTP API: build, push, blue/green deploy, secrets, metrics
-  mcp_adapter/      — MCP-сервер: ABAC-авторизация, инструменты для Claude/Cursor/VS Code
-  tool_proxy/       — HTTP-прокси для MCP-инструментов (данные, деплой, аналитика)
-infra/              — docker-compose, Traefik, Loki, Grafana, cAdvisor конфиги
-tasks-agent/        — пример задеплоенного агента (OpenAI + MCP)
-wiki/               — детальная документация архитектуры
-console/            — веб-версия (legacy, заменена CLI)
+pulsehub_demo/
+├── services/
+│   ├── deploy_service/     # Основной сервис: сборка, деплой, blue/green, API
+│   ├── mcp_adapter/        # MCP-сервер: инструменты деплоя для Claude Code
+│   └── tool_proxy/         # Прокси MCP-вызовов для запущенных агентов
+├── pulse_client/           # CLI-клиент (pip install pulsehub)
+├── infra/                  # Docker Compose, Traefik, Grafana/Loki конфиги
+├── tests/                  # Smoke-тесты
+├── scripts/                # Утилиты для настройки
+├── dev.sh / dev.ps1        # Запуск локального окружения
+├── ARCHITECTURE.md         # Архитектура системы
+└── SCENARIOS.md            # Сценарии: свой код и LLM-агент
 ```
 
-## MCP-интеграция с AI-редакторами
+---
 
-Помимо CLI, платформа подключается как MCP-сервер в Claude Code, Cursor, VS Code, Windsurf — `dev.ps1` автоматически записывает конфиги во все найденные редакторы.
+## Быстрый старт (локально)
+
+**Linux / macOS**
+```bash
+./dev.sh
+```
+
+**Windows**
+```powershell
+.\dev.ps1
+```
+
+Скрипт:
+1. Генерирует API-ключи в `infra/.env`
+2. Устанавливает MCP-адаптер
+3. Поднимает Docker-сервисы (реестр, Tool Proxy, Deploy Service)
+4. Настраивает `.mcp.json` для Claude Code
+
+После этого — открыть Claude Code в этой папке. MCP-инструменты подключаются автоматически.
+
+---
+
+## Использование
+
+### Через CLI
 
 ```bash
-.\dev.ps1   # → .mcp.json, .cursor/mcp.json, .vscode/mcp.json, .windsurf/mcp.json
+pip install pulsehub
+
+pulse config --server http://localhost:8090 --token localdev-token
+pulse ./my-project
 ```
 
-После этого `deploy_auto`, `deploy__logs`, `project__similar` и другие инструменты доступны прямо в чате с ИИ-ассистентом.
+### Через Claude Code (MCP)
+
+```
+project_init(name="my-bot", project_type="fastapi")
+# → пишешь бизнес-логику в my-bot/main.py
+deploy_auto(name="my-bot")
+# → https://my-bot.pulsetracker.ru
+```
+
+---
+
+## Smoke-тесты
+
+```bash
+python tests/smoke_test.py                          # локально
+python tests/smoke_test.py https://xyz.ngrok.dev    # remote
+```
+
+---
+
+## Продакшен
+
+```bash
+cp infra/.env.example infra/.env   # заполни домен, ключи
+docker compose -f infra/docker-compose.prod.yml up -d
+```
+
+Нужно: Linux-сервер с Docker, wildcard DNS (`*.домен → IP`), API-ключ DNS-провайдера для TLS.
